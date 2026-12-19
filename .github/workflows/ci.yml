@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ["8.1", "8.2", "8.3", "8.4"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: curl, hash, json, mbstring, zip
+
+      - name: Lint every PHP file
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            php -l "$file"
+          done < <(find . -type f -name '*.php' -print0)
+
+      - name: Validate JSON metadata and language bundles
+        run: |
+          php -r '
+            $files = array_merge(["metadata.json"], glob("languages/*.json") ?: []);
+            foreach ($files as $f) {
+              json_decode((string) file_get_contents($f), true, 16, JSON_THROW_ON_ERROR);
+            }
+            echo "Validated " . count($files) . " JSON files.\n";
+          '
+
+      - name: Run zero-dependency test suite and 20/20 conformance vectors
+        run: php tests/run_tests.php
+
+      - name: Build and verify deterministic Bludit release archive
+        run: |
+          bash scripts/build-release.sh
+          php -r '
+            $zipPath = "dist/paymos-1.0.0.zip";
+            $zip = new ZipArchive();
+            if ($zip->open($zipPath) !== true) {
+              fwrite(STDERR, "Failed to open {$zipPath}\n");
+              exit(1);
+            }
+            $required = [
+              "paymos/plugin.php",
+              "paymos/metadata.json",
+              "paymos/LICENSE",
+              "paymos/README.md",
+              "paymos/languages/en.json",
+              "paymos/languages/de.json",
+              "paymos/languages/es.json",
+              "paymos/languages/ru.json",
+              "paymos/src/PaymosCatalog.php",
+              "paymos/src/PaymosClient.php",
+              "paymos/src/PaymosSecurity.php",
+              "paymos/src/PaymosSigning.php",
+              "paymos/src/PaymosWebhook.php",
+            ];
+            foreach ($required as $entry) {
+              if ($zip->locateName($entry) === false) {
+                fwrite(STDERR, "Missing required entry: {$entry}\n");
+                exit(1);
+              }
+            }
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+              $name = $zip->getNameIndex($i);
+              if (!str_starts_with($name, "paymos/")) {
+                fwrite(STDERR, "Unexpected top-level entry: {$name}\n");
+                exit(1);
+              }
+              if (preg_match("#^paymos/(tests|scripts|docs|dist|\.github|\.git)(/|$)#", $name) === 1) {
+                fwrite(STDERR, "Non-runtime file found in release zip: {$name}\n");
+                exit(1);
+              }
+            }
+            $zip->close();
+            echo "Verified Bludit release archive cleanly.\n";
+          '

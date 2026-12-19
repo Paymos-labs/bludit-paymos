@@ -1,0 +1,10 @@
+{
+    "author": "Paymos Labs",
+    "email": "support@paymos.io",
+    "website": "https://paymos.io/docs/overview",
+    "version": "1.0.0",
+    "releaseDate": "2026-12-19",
+    "license": "MIT",
+    "compatible": "3.15,3.16",
+    "notes": "Zero-dependency Paymos crypto payment plugin for Bludit 3.x supporting 4 stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT across 13 mainnet networks, canonical HMAC-SHA256 signing, safe checkout shortcodes, and constant-time X-Webhook-Signature verification."
+}

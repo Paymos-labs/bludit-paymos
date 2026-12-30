@@ -368,6 +368,22 @@ class pluginPaymos extends Plugin
             }
         }
 
+        $apiKeyIsTest = PaymosWebhook::resolveApiKeyIsTest($apiKey);
+        $primarySecretIsTest = PaymosWebhook::resolveSecretIsTest($resolvedSecrets['webhookSecret']);
+        $previousSecretIsTest = PaymosWebhook::resolveSecretIsTest($resolvedSecrets['previousWebhookSecret']);
+        if (
+            ($apiKeyIsTest !== null && $primarySecretIsTest !== null && $apiKeyIsTest !== $primarySecretIsTest)
+            || ($apiKeyIsTest !== null && $previousSecretIsTest !== null && $apiKeyIsTest !== $previousSecretIsTest)
+            || ($primarySecretIsTest !== null && $previousSecretIsTest !== null && $primarySecretIsTest !== $previousSecretIsTest)
+        ) {
+            $this->notifyAdmin($this->lang(
+                'paymos-error-environment-mismatch',
+                'Webhook secret environment prefix conflicts with the configured Paymos API key.'
+            ));
+
+            return false;
+        }
+
         $this->db['apiKey'] = $apiKey;
         $this->db['apiSecret'] = $resolvedSecrets['apiSecret'];
         $this->db['projectId'] = $projectId;
@@ -674,6 +690,7 @@ class pluginPaymos extends Plugin
         }
 
         $signatureHeader = PaymosWebhook::extractSignatureHeader($headers);
+        $apiKey = $this->readSetting('apiKey');
         $primarySecret = $this->readSetting('webhookSecret');
         $previousSecret = $this->readSetting('previousWebhookSecret');
         $toleranceRaw = $this->readSetting('webhookTolerance', (string) PaymosWebhook::DEFAULT_TOLERANCE_SECONDS);
@@ -707,7 +724,10 @@ class pluginPaymos extends Plugin
                 $primarySecret,
                 $previousSecret !== '' ? $previousSecret : null,
                 $effectiveTolerance,
-                $effectiveNow
+                $effectiveNow,
+                [1, 2],
+                $apiKey,
+                true
             );
         } catch (\Throwable $e) {
             if ($e->getCode() === 401) {
@@ -716,6 +736,13 @@ class pluginPaymos extends Plugin
                     'invalid_signature',
                     'Webhook signature verification failed.',
                     'Unauthorized'
+                );
+            } elseif ($e->getCode() === 403) {
+                $problem = PaymosSecurity::problemResponse(
+                    403,
+                    'environment_mismatch',
+                    'Webhook environment does not match configured Paymos credentials.',
+                    'Forbidden'
                 );
             } else {
                 $problem = PaymosSecurity::problemResponse(

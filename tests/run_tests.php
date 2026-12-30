@@ -523,7 +523,7 @@ if (\$p->post()) { fwrite(STDERR, 'must fail on wrong tokenCSRF'); exit(5); }
 // 5. HTML_PATH_ROOT '/blog/' stripped cleanly in beforeSiteLoad()
 \$p->db['webhookSecret'] = 'whsec_subdir_test';
 \$now = time();
-\$payload = '{"event_id":"evt_sub_1","event_type":"invoice.paid","version":1,"occurred_at":' . \$now . ',"data":{"invoice_id":"inv_1"}}';
+\$payload = '{"event_id":"evt_sub_1","event_type":"invoice.paid","version":1,"occurred_at":' . \$now . ',"data":{"invoice_id":"inv_1","is_test":true}}';
 \$sig = \\Paymos\\Bludit\\PaymosWebhook::sign(\$payload, 'whsec_subdir_test', \$now);
 \$p->body = \$payload;
 \$GLOBALS['url'] = new UrlStub('/blog/paymos/webhook');
@@ -1332,7 +1332,7 @@ runTest('bludit H-1, M-1, M-4: bounded stream cap, non-POST/Content-Length pre-c
     unset($_SERVER['CONTENT_LENGTH']);
 
     // M-1: 415 Unsupported Media Type on missing/non-JSON/bad-charset Content-Type
-    $validBody = '{"event_id":"evt_http_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_http_1"}}';
+    $validBody = '{"event_id":"evt_http_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_http_1","is_test":false}}';
     $goodSig = PaymosWebhook::sign($validBody, 'whsec_live_handler_1', 1700000000);
     $prevSig = PaymosWebhook::sign($validBody, 'whsec_prev_handler_2', 1700000000);
 
@@ -1657,6 +1657,119 @@ PHP;
     [$rc, $out] = runPhpSubprocess($code);
     assertSame(0, $rc, 'R2-M1/M2 subprocess failed: ' . $out);
     assertSame('R2_M1_M2_SUBPROC_OK', trim($out), 'R2-M1/M2 subprocess output');
+});
+
+runTest('R10-A4-07: webhook environment parity enforces apiKey vs whsec_* + strict boolean data.is_test before handler dispatch', static function (): void {
+    $now = 1700000000;
+    $jsonHeaders = ['Content-Type' => 'application/json; charset=utf-8'];
+
+    $liveBody = '{"event_id":"evt_live_ok","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_live","is_test":false}}';
+    $sbxBody = '{"event_id":"evt_sbx_bad","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_sbx","is_test":true}}';
+    $missingBody = '{"event_id":"evt_no_flag","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_no"}}';
+    $strBody = '{"event_id":"evt_str_flag","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_str","is_test":"false"}}';
+    $intBody = '{"event_id":"evt_int_flag","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_int","is_test":0}}';
+    $nullBody = '{"event_id":"evt_null_flag","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_null","is_test":null}}';
+
+    // 1. Live apiKey + whsec_live_* accepts is_test=false
+    $livePlugin = new TestablePluginPaymos();
+    $livePlugin->db['apiKey'] = 'pk_live_bludit_1';
+    $livePlugin->db['webhookSecret'] = 'whsec_live_bludit_1';
+    $livePlugin->db['previousWebhookSecret'] = 'whsec_live_bludit_prev';
+    $handled = [];
+    $okResp = $livePlugin->processWebhookRequest(
+        'POST',
+        $liveBody,
+        $jsonHeaders + ['X-Webhook-Signature' => PaymosWebhook::sign($liveBody, 'whsec_live_bludit_1', $now)],
+        $now,
+        static function (array $evt) use (&$handled): void {
+            $handled[] = $evt['event_id'];
+        }
+    );
+    assertSame(200, $okResp['status'], 'matching live event accepted');
+    assertSame(['evt_live_ok'], $handled, 'handler called on matching live event');
+
+    // 2. Rejects sandbox, missing, string, int, null data.is_test with HTTP 403 environment_mismatch BEFORE handler
+    foreach ([
+        'sandbox is_test=true on live' => $sbxBody,
+        'missing data.is_test on live' => $missingBody,
+        'string "false" on live' => $strBody,
+        'int 0 on live' => $intBody,
+        'null is_test on live' => $nullBody,
+    ] as $label => $badBody) {
+        $called = 0;
+        $sig = PaymosWebhook::sign($badBody, 'whsec_live_bludit_1', $now);
+        $res = $livePlugin->processWebhookRequest(
+            'POST',
+            $badBody,
+            $jsonHeaders + ['X-Webhook-Signature' => $sig],
+            $now,
+            static function () use (&$called): void {
+                $called++;
+            }
+        );
+        assertSame(403, $res['status'], "R10-A4-07 ({$label}) returns HTTP 403");
+        assertSame('application/problem+json; charset=utf-8', $res['headers']['Content-Type'], "R10-A4-07 ({$label}) ProblemDetails Content-Type");
+        assertSame('nosniff', $res['headers']['X-Content-Type-Options'], "R10-A4-07 ({$label}) nosniff");
+        assertSame('no-store', $res['headers']['Cache-Control'], "R10-A4-07 ({$label}) no-store");
+        $problem = json_decode($res['body'], true, 16, JSON_THROW_ON_ERROR);
+        assertSame('environment_mismatch', $problem['code'], "R10-A4-07 ({$label}) code is environment_mismatch");
+        assertSame(0, $called, "R10-A4-07 ({$label}) must NEVER invoke handler");
+    }
+
+    // 3. Conflicting pk_live_* + whsec_test_* fails closed with HTTP 403 environment_mismatch (while bad sig stays 401)
+    $conflictPlugin = new TestablePluginPaymos();
+    $conflictPlugin->db['apiKey'] = 'pk_live_bludit_1';
+    $conflictPlugin->db['webhookSecret'] = 'whsec_test_conflict_1';
+    $conflictCalled = 0;
+    $conflictRes = $conflictPlugin->processWebhookRequest(
+        'POST',
+        $liveBody,
+        $jsonHeaders + ['X-Webhook-Signature' => PaymosWebhook::sign($liveBody, 'whsec_test_conflict_1', $now)],
+        $now,
+        static function () use (&$conflictCalled): void {
+            $conflictCalled++;
+        }
+    );
+    assertSame(403, $conflictRes['status'], 'conflicting pk_live_* + whsec_test_* returns 403');
+    $conflictProblem = json_decode($conflictRes['body'], true, 16, JSON_THROW_ON_ERROR);
+    assertSame('environment_mismatch', $conflictProblem['code'], 'conflicting pair returns environment_mismatch');
+    assertSame(0, $conflictCalled, 'conflicting pair never invokes handler');
+
+    $unauthConflict = $conflictPlugin->processWebhookRequest(
+        'POST',
+        $liveBody,
+        $jsonHeaders + ['X-Webhook-Signature' => 't=' . $now . ',v1=' . str_repeat('0', 64)],
+        $now
+    );
+    assertSame(401, $unauthConflict['status'], 'invalid signature on conflicting config still returns 401 (no config oracle)');
+
+    // 4. Rotation: matched previous secret whsec_test_* with empty apiKey rejects live payload is_test=false
+    $rotPlugin = new TestablePluginPaymos();
+    $rotPlugin->db['apiKey'] = '';
+    $rotPlugin->db['webhookSecret'] = 'whsec_generic_primary';
+    $rotPlugin->db['previousWebhookSecret'] = 'whsec_test_prev_rot';
+    $rotRes = $rotPlugin->processWebhookRequest(
+        'POST',
+        $liveBody,
+        $jsonHeaders + ['X-Webhook-Signature' => PaymosWebhook::sign($liveBody, 'whsec_test_prev_rot', $now)],
+        $now
+    );
+    assertSame(403, $rotRes['status'], 'matched whsec_test_* previous secret rejects live is_test=false with 403');
+
+    // 5. Admin post() rejects conflicting apiKey vs webhookSecret prefixes
+    $GLOBALS['security'] = new MockBluditSecurity('csrf_env_tok');
+    $adminPlugin = new TestablePluginPaymos();
+    $_POST = [
+        'tokenCSRF' => 'csrf_env_tok',
+        'apiKey' => 'pk_live_admin_key',
+        'webhookSecret' => 'whsec_test_mismatched',
+        'baseUrl' => 'https://api.paymos.io',
+        'webhookPath' => '/paymos/webhook',
+        'webhookTolerance' => '300',
+    ];
+    assertFalse($adminPlugin->post(), 'admin post() rejects conflicting pk_live_* + whsec_test_*');
+    $_POST = [];
+    unset($GLOBALS['security']);
 });
 
 echo "\nSummary: {$passed} passed, {$failed} failed.\n";

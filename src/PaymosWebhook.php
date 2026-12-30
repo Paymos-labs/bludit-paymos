@@ -184,6 +184,112 @@ final class PaymosWebhook
     }
 
     /**
+     * Resolve expected is_test flag from an API key prefix.
+     * pk_live_* / rk_live_* -> false (Production), pk_test_* / rk_test_* -> true (Sandbox), otherwise null.
+     */
+    public static function resolveApiKeyIsTest(?string $apiKey): ?bool
+    {
+        if (!is_string($apiKey)) {
+            return null;
+        }
+        $clean = trim($apiKey);
+        if (str_starts_with($clean, 'pk_live_') || str_starts_with($clean, 'rk_live_')) {
+            return false;
+        }
+        if (str_starts_with($clean, 'pk_test_') || str_starts_with($clean, 'rk_test_')) {
+            return true;
+        }
+
+        return null;
+    }
+
+    /**
+     * Resolve expected is_test flag from an explicit webhook secret prefix.
+     * whsec_live_* -> false (Production), whsec_test_* -> true (Sandbox), generic whsec_* -> null.
+     */
+    public static function resolveSecretIsTest(?string $secret): ?bool
+    {
+        if (!is_string($secret)) {
+            return null;
+        }
+        $clean = trim($secret);
+        if (str_starts_with($clean, 'whsec_live_')) {
+            return false;
+        }
+        if (str_starts_with($clean, 'whsec_test_')) {
+            return true;
+        }
+
+        return null;
+    }
+
+    /**
+     * Verify a Paymos webhook signature strictly in constant time and return all active
+     * signing secrets that matched (empty list when verification fails).
+     *
+     * Evaluates EVERY (secret, v1) combination across $secret and optional $previousSecret
+     * without early exit.
+     *
+     * @return list<string>
+     */
+    public static function verifyMatchedSecrets(
+        string $rawBody,
+        string $signatureHeader,
+        string $secret,
+        ?string $previousSecret = null,
+        int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
+        ?int $now = null
+    ): array {
+        if ($toleranceSeconds <= 0 || $toleranceSeconds > self::MAX_TOLERANCE_SECONDS) {
+            return [];
+        }
+
+        $currentTime = $now ?? time();
+        if ($currentTime <= 0) {
+            return [];
+        }
+
+        if (strlen($rawBody) > self::MAX_BODY_BYTES || preg_match('//u', $rawBody) !== 1) {
+            return [];
+        }
+
+        $parsed = self::parseHeader($signatureHeader);
+        if ($parsed === null) {
+            return [];
+        }
+
+        $secrets = self::collectActiveSecrets($secret, $previousSecret);
+        $hasConfiguredSecrets = $secrets !== [];
+        $evalSecrets = $hasConfiguredSecrets ? $secrets : [hash('sha256', 'paymos_bludit_constant_time_fallback')];
+
+        $timestamp = $parsed['timestamp'];
+        $signatures = $parsed['signatures'];
+        $withinWindow = abs($currentTime - $timestamp) <= $toleranceSeconds;
+        $signedPayload = $timestamp . '.' . $rawBody;
+
+        // Evaluate EVERY (secret, v1) pair with constant-time hash_equals and NO early exit.
+        $matchedSecrets = [];
+        foreach ($evalSecrets as $activeSecret) {
+            $expected = hash_hmac('sha256', $signedPayload, $activeSecret);
+            $secretMatched = 0;
+            foreach ($signatures as $candidate) {
+                if (hash_equals($expected, $candidate)) {
+                    $secretMatched |= 1;
+                }
+            }
+            if ($secretMatched === 1) {
+                $matchedSecrets[] = $activeSecret;
+            }
+        }
+
+        if (!$hasConfiguredSecrets || !$withinWindow || $matchedSecrets === []) {
+            return [];
+        }
+
+        return $matchedSecrets;
+    }
+
+    /**
      * Verify a Paymos webhook signature strictly in constant time.
      *
      * Evaluates EVERY (secret, v1) combination across $secret and optional $previousSecret
@@ -198,52 +304,62 @@ final class PaymosWebhook
         int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
         ?int $now = null
     ): bool {
-        if ($toleranceSeconds <= 0 || $toleranceSeconds > self::MAX_TOLERANCE_SECONDS) {
-            return false;
-        }
+        return self::verifyMatchedSecrets($rawBody, $signatureHeader, $secret, $previousSecret, $toleranceSeconds, $now) !== [];
+    }
 
-        $currentTime = $now ?? time();
-        if ($currentTime <= 0) {
-            return false;
-        }
+    /**
+     * Enforce environment parity across configured apiKey, matched signing secret prefix(es),
+     * and strict boolean data.is_test in the decoded webhook event.
+     *
+     * @param array<string, mixed> $event
+     * @param list<string>         $matchedSecrets
+     * @throws RuntimeException with code 403 on environment_mismatch
+     */
+    public static function assertEnvironmentParity(
+        array $event,
+        array $matchedSecrets,
+        ?string $apiKey = null
+    ): void {
+        $expectedIsTest = self::resolveApiKeyIsTest($apiKey);
 
-        if (strlen($rawBody) > self::MAX_BODY_BYTES || preg_match('//u', $rawBody) !== 1) {
-            return false;
-        }
-
-        $parsed = self::parseHeader($signatureHeader);
-        if ($parsed === null) {
-            return false;
-        }
-
-        $secrets = self::collectActiveSecrets($secret, $previousSecret);
-        $hasConfiguredSecrets = $secrets !== [];
-        $evalSecrets = $hasConfiguredSecrets ? $secrets : [hash('sha256', 'paymos_bludit_constant_time_fallback')];
-
-        $timestamp = $parsed['timestamp'];
-        $signatures = $parsed['signatures'];
-        $withinWindow = abs($currentTime - $timestamp) <= $toleranceSeconds;
-        $signedPayload = $timestamp . '.' . $rawBody;
-
-        // Evaluate EVERY (secret, v1) pair with constant-time hash_equals and NO early exit.
-        $matched = 0;
-        foreach ($evalSecrets as $activeSecret) {
-            $expected = hash_hmac('sha256', $signedPayload, $activeSecret);
-            foreach ($signatures as $candidate) {
-                if (hash_equals($expected, $candidate)) {
-                    $matched |= 1;
+        foreach ($matchedSecrets as $matchedSecret) {
+            $secretIsTest = self::resolveSecretIsTest($matchedSecret);
+            if ($secretIsTest !== null) {
+                if ($expectedIsTest !== null && $expectedIsTest !== $secretIsTest) {
+                    throw new RuntimeException(
+                        'Webhook environment mismatch (environment_mismatch): signing secret conflicts with configured API key.',
+                        403
+                    );
                 }
+                $expectedIsTest = $secretIsTest;
             }
         }
 
-        return $hasConfiguredSecrets && $withinWindow && ($matched === 1);
+        if ($expectedIsTest === null) {
+            return;
+        }
+
+        $data = $event['data'] ?? null;
+        if (
+            !is_array($data)
+            || !array_key_exists('is_test', $data)
+            || !is_bool($data['is_test'])
+            || $data['is_test'] !== $expectedIsTest
+        ) {
+            throw new RuntimeException(
+                'Webhook environment mismatch (environment_mismatch): payload data.is_test does not match configured environment.',
+                403
+            );
+        }
     }
 
     /**
      * Verify the signature against exact raw UTF-8 bytes FIRST, then decode and validate
-     * the canonical Paymos webhook event envelope.
+     * the canonical Paymos webhook event envelope, and (when $enforceEnvironment is true
+     * or $apiKey is non-empty) enforce strict boolean data.is_test environment parity.
      *
-     * Throws RuntimeException with code 401 on signature failure or 400 on payload/envelope failure.
+     * Throws RuntimeException with code 401 on signature failure, 400 on payload/envelope failure,
+     * or 403 on environment_mismatch.
      *
      * @param list<int> $allowedVersions
      * @return array<string, mixed>
@@ -256,9 +372,19 @@ final class PaymosWebhook
         ?string $previousSecret = null,
         int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
         ?int $now = null,
-        array $allowedVersions = [1, 2]
+        array $allowedVersions = [1, 2],
+        ?string $apiKey = null,
+        bool $enforceEnvironment = false
     ): array {
-        if (!self::verify($rawBody, $signatureHeader, $secret, $previousSecret, $toleranceSeconds, $now)) {
+        $matchedSecrets = self::verifyMatchedSecrets(
+            $rawBody,
+            $signatureHeader,
+            $secret,
+            $previousSecret,
+            $toleranceSeconds,
+            $now
+        );
+        if ($matchedSecrets === []) {
             throw new RuntimeException('Webhook signature verification failed.', 401);
         }
 
@@ -304,6 +430,10 @@ final class PaymosWebhook
         // Verify raw JSON "data" is an object (stdClass) so empty {} is preserved while [] is rejected.
         if (!property_exists($rawObject, 'data') || !$rawObject->data instanceof \stdClass || !is_array($decoded['data'])) {
             throw new RuntimeException('Webhook payload requires an object data field.', 400);
+        }
+
+        if ($enforceEnvironment || ($apiKey !== null && trim($apiKey) !== '')) {
+            self::assertEnvironmentParity($decoded, $matchedSecrets, $apiKey);
         }
 
         return $decoded;
